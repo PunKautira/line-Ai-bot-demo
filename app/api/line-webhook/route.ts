@@ -3,11 +3,9 @@ import { after } from "next/server";
 import { validateSignature, type webhook } from "@line/bot-sdk";
 import {
   DEFAULT_REPLY,
-  ENABLE_MYID_COMMAND,
   ERROR_REPLY,
   HEALTH_KEYWORDS,
   HEALTH_PREFIX,
-  MYID_COMMAND,
 } from "@/lib/constants";
 import { getFaq } from "@/lib/sheet";
 import { askGemini } from "@/lib/gemini";
@@ -94,13 +92,6 @@ async function handleEvent(
   }
 
   const question = event.message.text;
-
-  // โหมดชั่วคราว: #myid → ตอบ userId ของคนที่พิมพ์ (ปิดก่อนใช้จริง)
-  if (ENABLE_MYID_COMMAND && question.trim().toLowerCase() === MYID_COMMAND) {
-    await reply(replyToken, userId ? `userId ของคุณคือ\n${userId}` : "ไม่พบ userId ครับ");
-    logOutcome("myid", startedAt);
-    return null;
-  }
 
   // 3) ดึง FAQ
   const faq = await getFaq();
