@@ -15,9 +15,8 @@ import { errMsg, getLineClient } from "@/lib/line";
 // ให้งานแจ้งแอดมิน (ทำหลังส่ง response แล้ว) มีเวลาพอ
 export const maxDuration = 30;
 
-/** ทั้งหมดต้อง reply เสร็จภายใน 10 วิ → ให้ Gemini จบภายใน 9 วิหลังรับ request (เผื่อเวลา reply) */
+/** ทั้งหมดต้อง reply เสร็จภายใน 10 วิ → ให้ Gemini (รวม model สำรอง) จบภายใน 9 วิหลังรับ request */
 const REPLY_DEADLINE_MS = 9_000;
-const GEMINI_TIMEOUT_MS = 8_000;
 
 type AdminNotice = { userId?: string; question: string; reason: NotifyReason };
 
@@ -101,14 +100,10 @@ async function handleEvent(
     return { userId, question, reason: "sheet_unavailable" };
   }
 
-  // 4) ถาม Gemini (timeout 8 วิ หรือน้อยกว่าถ้าเวลาเหลือไม่พอ)
-  const timeoutMs = Math.max(
-    1_000,
-    Math.min(GEMINI_TIMEOUT_MS, startedAt + REPLY_DEADLINE_MS - Date.now()),
-  );
+  // 4) ถาม Gemini (model หลัก → ถ้าล่มลอง model สำรอง 1 ครั้ง · ต้องจบก่อน deadline)
   let result;
   try {
-    result = await askGemini(question, faq.csv, timeoutMs);
+    result = await askGemini(question, faq.csv, startedAt + REPLY_DEADLINE_MS);
   } catch (err) {
     console.error(`[webhook] step=gemini failed: ${errMsg(err)}`);
     await reply(replyToken, ERROR_REPLY);

@@ -1,15 +1,28 @@
 // ตั้งค่า Gemini ที่เดียว · ประกอบ system prompt · เรียก Gemini · log · เช็ค finishReason
-import { FinishReason, GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { ApiError, FinishReason, GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { HANDOFF_TOKEN } from "./constants";
 
-/** ชื่อ model — เปลี่ยนที่นี่ที่เดียว */
+/** ชื่อ model หลัก — เปลี่ยนที่นี่ที่เดียว */
 export const GEMINI_MODEL = "gemini-4-hydrogen";
+
+/**
+ * model สำรอง — ใช้ 1 ครั้งเมื่อ model หลักได้ 503/429/5xx หรือ timeout
+ * (วัดจริง 2 ธ.ค. 2026: Hydrogen ได้ 503 ต่อเนื่อง · 3.5-flash-lite ตอบใน ~1 วิ ตรงตาม FAQ)
+ */
+export const GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 // ห้ามตั้ง temperature / topP / topK (ปล่อย default)
 // thinkingLevel = LOW เพราะ default ของ Hydrogen คือ HIGH ซึ่งช้าเกินไปสำหรับแชท
 // ห้ามใส่ thinkingBudget คู่กับ thinkingLevel
 // maxOutputTokens นับรวม thinking + คำตอบ
 const MAX_OUTPUT_TOKENS = 1024;
+
+/** model หลักรอได้นานสุด 8 วิ */
+const PRIMARY_MAX_MS = 8_000;
+/** กันเวลาไว้ให้ model สำรอง */
+const FALLBACK_RESERVE_MS = 2_500;
+/** ถ้าเหลือเวลาน้อยกว่านี้ ไม่ต้องลอง model สำรอง */
+const MIN_ATTEMPT_MS = 1_000;
 
 let client: GoogleGenAI | null = null;
 function getClient(): GoogleGenAI {
@@ -25,31 +38,65 @@ export type GeminiResult = {
   /** true = ต้องส่งต่อแอดมิน ([HANDOFF] / MAX_TOKENS / คำตอบว่าง) */
   handoff: boolean;
   finishReason: string;
+  /** model ที่ตอบจริง */
+  model: string;
 };
 
 /**
- * ถาม Gemini · throw ถ้า timeout หรือ error (ให้ route ตอบ ERROR_REPLY)
+ * ถาม Gemini ให้เสร็จก่อน deadlineAt (เวลาแบบ Date.now())
+ * model หลักล่ม (503/429/5xx/timeout) → ลอง model สำรอง 1 ครั้ง
+ * ถ้ายังไม่ได้ → throw (ให้ route ตอบ ERROR_REPLY + แจ้งแอดมิน)
  */
 export async function askGemini(
   question: string,
   faqCsv: string,
+  deadlineAt: number,
+): Promise<GeminiResult> {
+  const systemInstruction = buildSystemPrompt(faqCsv);
+  const contents = `<question>\n${sanitizeQuestion(question)}\n</question>`;
+
+  const primaryTimeout = clamp(
+    deadlineAt - Date.now() - FALLBACK_RESERVE_MS,
+    MIN_ATTEMPT_MS,
+    PRIMARY_MAX_MS,
+  );
+  try {
+    return await generate(GEMINI_MODEL, systemInstruction, contents, primaryTimeout, false);
+  } catch (err) {
+    if (!isTemporaryFailure(err)) throw err;
+
+    const fallbackTimeout = deadlineAt - Date.now();
+    console.warn(
+      `[gemini] step=gemini_primary model=${GEMINI_MODEL} failed: ${describe(err)} → ` +
+        (fallbackTimeout >= MIN_ATTEMPT_MS ? `trying ${GEMINI_FALLBACK_MODEL}` : "no time left for fallback"),
+    );
+    if (fallbackTimeout < MIN_ATTEMPT_MS) throw err;
+
+    return await generate(GEMINI_FALLBACK_MODEL, systemInstruction, contents, fallbackTimeout, true);
+  }
+}
+
+async function generate(
+  model: string,
+  systemInstruction: string,
+  contents: string,
   timeoutMs: number,
+  isFallback: boolean,
 ): Promise<GeminiResult> {
   const started = Date.now();
 
   const response = await getClient().models.generateContent({
-    model: GEMINI_MODEL,
-    contents: `<question>\n${sanitizeQuestion(question)}\n</question>`,
+    model,
+    contents,
     config: {
-      systemInstruction: buildSystemPrompt(faqCsv),
+      systemInstruction,
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       abortSignal: AbortSignal.timeout(timeoutMs),
     },
   });
 
-  const candidate = response.candidates?.[0];
-  const finishReason = candidate?.finishReason ?? "NONE";
+  const finishReason = response.candidates?.[0]?.finishReason ?? "NONE";
   const text = (response.text ?? "").trim();
   const usage = response.usageMetadata;
 
@@ -57,7 +104,8 @@ export async function askGemini(
   console.log(
     JSON.stringify({
       tag: "gemini",
-      model: GEMINI_MODEL,
+      model,
+      fallback: isFallback,
       finishReason,
       thoughtsTokenCount: usage?.thoughtsTokenCount ?? 0,
       candidatesTokenCount: usage?.candidatesTokenCount ?? 0,
@@ -70,7 +118,27 @@ export async function askGemini(
     text.includes(HANDOFF_TOKEN) ||
     finishReason === FinishReason.MAX_TOKENS;
 
-  return { text: handoff ? "" : text, handoff, finishReason };
+  return { text: handoff ? "" : text, handoff, finishReason, model };
+}
+
+/** 503 / 429 / 5xx / timeout / เน็ตหลุด = ล่มชั่วคราว → ลอง model สำรองได้ */
+function isTemporaryFailure(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 429 || err.status >= 500;
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "AbortError" ||
+    err.name === "TimeoutError" ||
+    /aborted|timed? ?out|fetch failed/i.test(err.message)
+  );
+}
+
+function describe(err: unknown): string {
+  if (err instanceof ApiError) return `HTTP ${err.status}`;
+  return err instanceof Error ? err.message : String(err);
+}
+
+function clamp(n: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, n));
 }
 
 /** กันลูกค้าพิมพ์ tag ปลอมเพื่อหลุดออกจาก <question> */
