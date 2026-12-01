@@ -63,10 +63,11 @@ function parseFaq(text: string): FaqRow[] {
   const table = parseCsv(text.replace(/^﻿/, ""));
   if (table.length < 2) return [];
 
-  const header = table[0].map((h) => h.trim().toLowerCase());
-  const iCat = header.indexOf("category");
-  const iQ = header.indexOf("question");
-  const iA = header.indexOf("answer");
+  const header = table[0].map(normalizeHeader);
+  const find = (names: string[]) => header.findIndex((h) => names.includes(h));
+  const iCat = find(HEADER_ALIASES.category);
+  const iQ = find(HEADER_ALIASES.question);
+  const iA = find(HEADER_ALIASES.answer);
   if (iQ === -1 || iA === -1) {
     throw new Error(`missing columns, got header: ${header.join(",")}`);
   }
@@ -79,6 +80,18 @@ function parseFaq(text: string): FaqRow[] {
       answer: (r[iA] ?? "").trim(),
     }))
     .filter((r) => r.question !== "" && r.answer !== "");
+}
+
+/** ชื่อหัวคอลัมน์ที่ยอมรับ (ไทยหรืออังกฤษก็ได้) */
+const HEADER_ALIASES = {
+  category: ["category", "หมวด", "หมวดหมู่"],
+  question: ["question", "คำถาม"],
+  answer: ["answer", "คำตอบ"],
+};
+
+/** ตัดช่องว่าง / BOM / ช่องว่างล่องหน แล้วทำเป็นตัวพิมพ์เล็ก */
+function normalizeHeader(h: string): string {
+  return h.replace(/[﻿​ ]/g, "").trim().toLowerCase();
 }
 
 /** CSV parser แบบมาตรฐาน (รองรับ "..." ที่มี , หรือขึ้นบรรทัดใหม่ข้างใน) */
